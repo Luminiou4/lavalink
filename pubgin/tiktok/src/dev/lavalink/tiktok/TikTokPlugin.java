@@ -18,8 +18,8 @@ public class TikTokPlugin implements AudioPlayerManagerConfiguration {
 
     @Override
     public AudioPlayerManager configure(AudioPlayerManager manager) {
-        log.info("Registering TikTokAudioSourceManager to Lavalink...");
-        manager.registerSourceManager(new TikTokAudioSourceManager());
+        log.info("Registering TikTok/Douyin AudioSourceManager to Lavalink...");
+        manager.registerSourceManager(new TikTokAudioSourceManager(manager));
         return manager;
     }
 }

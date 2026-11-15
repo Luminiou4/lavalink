@@ -149,6 +149,28 @@ plugins:
     providers:
       - 'ytsearch:%QUERY% NCS'
 
+  instagram:
+    enabled: true
+    preferAudioDash: true
+    providers:
+      - 'ytsearch:%QUERY%'
+
+  facebook:
+    enabled: true
+    preferHd: true
+    providers:
+      - 'ytsearch:%QUERY%'
+
+  threads:
+    enabled: true
+    providers:
+      - 'ytsearch:%QUERY%'
+
+  x:
+    enabled: true
+    providers:
+      - 'ytsearch:%QUERY%'
+
 logging:
   file:
     path: ./logs/
