@@ -6,7 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
-@Service
+@Service("customZingMp3Plugin")
 public class ZingMp3Plugin implements AudioPlayerManagerConfiguration {
     private static final Logger log = LoggerFactory.getLogger(ZingMp3Plugin.class);
     private final ZingMp3Config config;

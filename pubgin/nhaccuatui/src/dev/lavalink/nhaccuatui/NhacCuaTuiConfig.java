@@ -7,7 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-@Component
+@Component("customNhacCuaTuiConfig")
 @ConfigurationProperties(prefix = "plugins.nhaccuatui")
 public class NhacCuaTuiConfig {
     private boolean enabled = true;

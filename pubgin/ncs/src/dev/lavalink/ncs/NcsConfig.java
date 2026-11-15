@@ -7,7 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-@Component
+@Component("customNcsConfig")
 @ConfigurationProperties(prefix = "plugins.ncs")
 public class NcsConfig {
     private boolean enabled = true;

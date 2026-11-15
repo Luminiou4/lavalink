@@ -6,7 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
-@Service
+@Service("customNcsPlugin")
 public class NcsPlugin implements AudioPlayerManagerConfiguration {
     private static final Logger log = LoggerFactory.getLogger(NcsPlugin.class);
     private final NcsConfig config;

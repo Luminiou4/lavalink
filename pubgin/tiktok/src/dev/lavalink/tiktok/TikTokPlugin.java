@@ -4,7 +4,9 @@ import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager;
 import dev.arbjerg.lavalink.api.AudioPlayerManagerConfiguration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
 
+@Service("customTikTokPlugin")
 public class TikTokPlugin implements AudioPlayerManagerConfiguration {
     private static final Logger log = LoggerFactory.getLogger(TikTokPlugin.class);
 

@@ -7,7 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-@Component
+@Component("customZingMp3Config")
 @ConfigurationProperties(prefix = "plugins.zingmp3")
 public class ZingMp3Config {
     private boolean enabled = true;
