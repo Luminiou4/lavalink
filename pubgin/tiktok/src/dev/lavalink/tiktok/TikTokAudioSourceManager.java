@@ -19,10 +19,17 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.CookieManager;
+import java.net.CookiePolicy;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -41,15 +48,23 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
     private static final Pattern TIKTOK_URL_PATTERN = Pattern.compile("^(https?://)?(www\\.|vt\\.|vm\\.|m\\.|v\\.)?tiktok\\.com/.*$", Pattern.CASE_INSENSITIVE);
     private static final Pattern DOUYIN_URL_PATTERN = Pattern.compile("^(https?://)?([a-z0-9-]+\\.)?(douyin\\.com|iesdouyin\\.com)/.*$", Pattern.CASE_INSENSITIVE);
     private static final Pattern VIDEO_ID_PATTERN = Pattern.compile("/(?:video|photo)/(\\d+)");
-    private static final Pattern DOUYIN_ID_PATTERN = Pattern.compile("(?:share/video/|/video/|modal_id=)(\\d+)");
+    private static final Pattern DOUYIN_ID_PATTERN = Pattern.compile("(?:share/(?:video|note)/|/(?:video|note)/|modal_id=)(\\d+)");
+    private static final Pattern DOUYIN_SHORT_CODE_PATTERN = Pattern.compile("^(?:https?://)?(?:www\\.|m\\.|v\\.)?douyin\\.com/([A-Za-z0-9_-]{6,24})(?:[/?#].*)?$", Pattern.CASE_INSENSITIVE);
+    private static final Set<String> DOUYIN_RESERVED_PATHS = Set.of(
+            "video", "note", "share", "user", "music", "hot", "search",
+            "jingxuan", "discover", "follow", "friend", "live", "channel", "aweme", "web"
+    );
     private static final Pattern BING_U_LINK_PATTERN = Pattern.compile("u=a1(aHR0[A-Za-z0-9_-]+)");
     private static final String SEARCH_PREFIX = "tiktoksearch:";
     private static final String DOUYIN_SEARCH_PREFIX = "douyinsearch:";
     private static final String DOUYIN_SHORT_SEARCH_PREFIX = "dysearch:";
     private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    private static final String MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    private static final String MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
+    private static final String ANDROID_MOBILE_UA = "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36";
 
     private final HttpAudioSourceManager httpAudioSourceManager;
+    private final CookieManager cookieManager;
+    private final HttpClient httpClient;
     private final AtomicReference<AudioPlayerManager> audioPlayerManagerRef = new AtomicReference<>();
 
     public TikTokAudioSourceManager() {
@@ -58,6 +73,13 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
 
     public TikTokAudioSourceManager(AudioPlayerManager manager) {
         this.httpAudioSourceManager = new HttpAudioSourceManager();
+        this.cookieManager = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
+        this.httpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_2)
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .cookieHandler(this.cookieManager)
+                .connectTimeout(Duration.ofSeconds(10))
+                .build();
         if (manager != null) {
             this.audioPlayerManagerRef.set(manager);
         }
@@ -127,10 +149,22 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
                 }
             }
             log.warn("No playable audio URL found for TikTok: {}", tiktokUrl);
-            return null;
+            return AudioReference.NO_TRACK;
         } catch (Exception e) {
             log.error("Failed to load TikTok track from {}: {}", tiktokUrl, e.getMessage());
-            return null;
+            return AudioReference.NO_TRACK;
+        }
+    }
+
+    private static final class HttpFetchResult {
+        final int status;
+        final String finalUrl;
+        final String body;
+
+        HttpFetchResult(int status, String finalUrl, String body) {
+            this.status = status;
+            this.finalUrl = finalUrl;
+            this.body = body;
         }
     }
 
@@ -138,42 +172,111 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
         String fullUrl = douyinUrl.startsWith("http") ? douyinUrl : "https://" + douyinUrl;
         try {
             log.info("Fetching Douyin metadata for: {}", fullUrl);
-            String resolvedUrl = resolveRedirects(fullUrl, MOBILE_UA);
-            String awemeId = "";
-            Matcher m = DOUYIN_ID_PATTERN.matcher(resolvedUrl);
-            if (m.find()) {
-                awemeId = m.group(1);
-            } else {
-                Matcher origM = DOUYIN_ID_PATTERN.matcher(fullUrl);
-                if (origM.find()) {
-                    awemeId = origM.group(1);
+            String normalizedTarget = normalizeDouyinShortUrl(fullUrl);
+            String resolvedUrl = normalizedTarget;
+            String awemeId = extractDouyinAwemeId(fullUrl);
+            String initialHtml = "";
+
+            if (awemeId.isEmpty()) {
+                HttpFetchResult first = fetchDouyinHttp(normalizedTarget, ANDROID_MOBILE_UA, "https://www.douyin.com/");
+                if (first != null) {
+                    if (first.finalUrl != null && !first.finalUrl.isEmpty()) {
+                        resolvedUrl = first.finalUrl;
+                    }
+                    initialHtml = first.body != null ? first.body : "";
+                    awemeId = extractDouyinAwemeId(resolvedUrl);
+                }
+                if (awemeId.isEmpty()) {
+                    resolvedUrl = resolveRedirects(normalizedTarget, ANDROID_MOBILE_UA);
+                    awemeId = extractDouyinAwemeId(resolvedUrl);
                 }
             }
 
-            if (!awemeId.isEmpty()) {
-                AudioItem direct = loadDouyinSharePage(awemeId, resolvedUrl);
+            if (!initialHtml.isEmpty() && initialHtml.contains("videoInfoRes") && !awemeId.isEmpty()) {
+                AudioItem directFromRedirect = parseDouyinShareHtml(initialHtml, awemeId, resolvedUrl);
+                if (directFromRedirect != null) {
+                    return directFromRedirect;
+                }
+            }
+
+            boolean isNote = resolvedUrl.contains("/note/") || fullUrl.contains("/note/");
+            if (!awemeId.isEmpty() && !isWafChallenge(initialHtml)) {
+                AudioItem direct = loadDouyinSharePage(awemeId, resolvedUrl, isNote);
                 if (direct != null) {
                     return direct;
                 }
             }
-            AudioItem tikwm = loadTikTokUrl(null, resolvedUrl);
-            if (tikwm != null) {
-                return tikwm;
-            }
-            if (manager != null && !awemeId.isEmpty()) {
-                return delegateMirror(manager, "douyin " + awemeId);
-            }
-            return null;
+
+            log.warn("No playable Douyin stream extracted for: {} (awemeId={})", fullUrl, awemeId);
+            return AudioReference.NO_TRACK;
         } catch (Exception e) {
             log.error("Failed to load Douyin track from {}: {}", fullUrl, e.getMessage());
-            return loadTikTokUrl(manager, fullUrl);
+            return AudioReference.NO_TRACK;
         }
     }
 
+    /** Rewrites bare douyin.com/<shortCode> share links to v.douyin.com/<shortCode>/ so short-link redirects resolve. */
+    public static String normalizeDouyinShortUrl(String fullUrl) {
+        if (DOUYIN_ID_PATTERN.matcher(fullUrl).find()) {
+            return fullUrl;
+        }
+        Matcher shortM = DOUYIN_SHORT_CODE_PATTERN.matcher(fullUrl);
+        if (shortM.matches()) {
+            String code = shortM.group(1);
+            if (!DOUYIN_RESERVED_PATHS.contains(code.toLowerCase(Locale.ROOT))) {
+                return "https://v.douyin.com/" + code + "/";
+            }
+        }
+        return fullUrl;
+    }
+
+    public static String extractDouyinAwemeId(String url) {
+        if (url == null || url.isEmpty()) {
+            return "";
+        }
+        Matcher m = DOUYIN_ID_PATTERN.matcher(url);
+        return m.find() ? m.group(1) : "";
+    }
+
+    private static boolean isWafChallenge(String html) {
+        return html != null && (html.contains("waf-jschallenge") || html.contains("_wafchallengeid"));
+    }
+
     private AudioItem loadDouyinSharePage(String awemeId, String canonicalUrl) {
+        boolean isNote = canonicalUrl != null && canonicalUrl.contains("/note/");
+        return loadDouyinSharePage(awemeId, canonicalUrl, isNote);
+    }
+
+    private AudioItem loadDouyinSharePage(String awemeId, String canonicalUrl, boolean isNote) {
+        String shareKind = isNote ? "note" : "video";
+        String canonicalShareUrl = "https://www.iesdouyin.com/share/" + shareKind + "/" + awemeId + "/";
+        String[] targets = (canonicalUrl != null && canonicalUrl.contains("iesdouyin.com/share/"))
+                ? new String[]{ canonicalShareUrl, canonicalUrl }
+                : new String[]{ canonicalShareUrl };
+        String[] userAgents = { ANDROID_MOBILE_UA, MOBILE_UA };
+
+        for (String ua : userAgents) {
+            String target = (ua.equals(MOBILE_UA) && targets.length > 1) ? targets[1] : targets[0];
+            HttpFetchResult res = fetchDouyinHttp(target, ua, "https://www.douyin.com/");
+            if (res == null || res.status >= 400 || res.body.isEmpty()) {
+                continue;
+            }
+            if (isWafChallenge(res.body)) {
+                log.debug("Douyin edge returned WAF challenge for {}", awemeId);
+                return null;
+            }
+            if (res.body.contains("videoInfoRes")) {
+                AudioItem parsed = parseDouyinShareHtml(res.body, awemeId, canonicalUrl);
+                if (parsed != null) {
+                    return parsed;
+                }
+            }
+        }
+        return null;
+    }
+
+    public AudioItem parseDouyinShareHtml(String html, String awemeId, String canonicalUrl) {
         try {
-            String shareUrl = "https://www.iesdouyin.com/share/video/" + awemeId + "/";
-            String html = fetchUrlString(shareUrl, "https://www.iesdouyin.com/", MOBILE_UA);
             int marker = html.indexOf("_ROUTER_DATA");
             if (marker < 0) {
                 return null;
@@ -196,6 +299,9 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
             }
             Map<String, Object> page = asMap(loaderData.get("video_(id)/page"));
             if (page == null) {
+                page = asMap(loaderData.get("note_(id)/page"));
+            }
+            if (page == null) {
                 for (Object val : loaderData.values()) {
                     Map<String, Object> candidate = asMap(val);
                     if (candidate != null && candidate.containsKey("videoInfoRes")) {
@@ -216,11 +322,11 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
 
             Map<String, Object> music = asMap(item.get("music"));
             Map<String, Object> playUrlObj = asMap(music != null ? music.get("play_url") : null);
-            String musicUrl = firstUrlFromList(asList(playUrlObj != null ? playUrlObj.get("url_list") : null));
+            String musicUrl = normalizeMediaUrl(firstUrlFromList(asList(playUrlObj != null ? playUrlObj.get("url_list") : null)));
 
             Map<String, Object> video = asMap(item.get("video"));
             Map<String, Object> playAddr = asMap(video != null ? video.get("play_addr") : null);
-            String videoUrl = firstUrlFromList(asList(playAddr != null ? playAddr.get("url_list") : null));
+            String videoUrl = normalizeMediaUrl(firstUrlFromList(asList(playAddr != null ? playAddr.get("url_list") : null)));
             if (!videoUrl.isEmpty()) {
                 videoUrl = videoUrl.replace("playwm", "play");
             }
@@ -244,10 +350,10 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
             );
             Map<String, Object> coverObj = asMap(video != null ? video.get("cover") : null);
             Map<String, Object> musicCover = asMap(music != null ? music.get("cover_large") : null);
-            String artwork = firstNonBlank(
+            String artwork = normalizeMediaUrl(firstNonBlank(
                     firstUrlFromList(asList(coverObj != null ? coverObj.get("url_list") : null)),
                     firstUrlFromList(asList(musicCover != null ? musicCover.get("url_list") : null))
-            );
+            ));
 
             long vidDurMs = asLong(video != null ? video.get("duration") : null, 0L);
             if (vidDurMs <= 0) {
@@ -281,11 +387,30 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
         }
     }
 
+    private HttpFetchResult fetchDouyinHttp(String url, String ua, String referer) {
+        try {
+            HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(12))
+                    .header("User-Agent", ua)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+            if (referer != null && !referer.isEmpty()) {
+                req.header("Referer", referer);
+            }
+            HttpResponse<String> resp = httpClient.send(req.GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            String finalUrl = resp.uri() != null ? resp.uri().toString() : url;
+            return new HttpFetchResult(resp.statusCode(), finalUrl, resp.body() != null ? resp.body() : "");
+        } catch (Exception e) {
+            log.debug("Douyin HTTP fetch failed for {}: {}", url, e.getMessage());
+            return null;
+        }
+    }
+
     private static String firstUrlFromList(List<Object> list) {
         if (list == null) return "";
         for (Object item : list) {
             String u = asString(item);
-            if (u.startsWith("http")) return u;
+            if (u.startsWith("http") || u.startsWith("//")) return u;
         }
         return "";
     }

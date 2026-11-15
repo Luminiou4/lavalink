@@ -84,7 +84,26 @@ public class SmokeSocial {
         AudioItem ttItem = tt.loadItem(mgr, new AudioReference("https://www.tiktok.com/@tiktok/video/7106594312292453675", null));
         require(ttItem instanceof TikTokAudioTrack, "TikTok URL failed");
         showTrack("TikTok URL", (AudioTrack) ttItem, ((TikTokAudioTrack) ttItem).getPlaybackUrl());
-        List<String> dyUrls = ((TikTokAudioSourceManager) tt).searchBingDouyinUrls("nhac hoa", 5);
+
+        TikTokAudioSourceManager ttMgr = (TikTokAudioSourceManager) tt;
+        // Direct Douyin short-link rewrite & _ROUTER_DATA parser checks
+        require("https://v.douyin.com/PY8R5qFEc7o/".equals(TikTokAudioSourceManager.normalizeDouyinShortUrl("https://douyin.com/PY8R5qFEc7o/")), "Bare douyin.com short rewrite failed");
+        require("https://www.douyin.com/video/7705979097955994916".equals(TikTokAudioSourceManager.normalizeDouyinShortUrl("https://www.douyin.com/video/7705979097955994916")), "Canonical video URL should not be rewritten");
+        require("7705979097955994916".equals(TikTokAudioSourceManager.extractDouyinAwemeId("https://www.iesdouyin.com/share/note/7705979097955994916/")), "Douyin note ID extract failed");
+        String sampleRouterHtml = "<script>window._ROUTER_DATA = {\"loaderData\":{\"video_(id)\\u002Fpage\":{\"videoInfoRes\":{\"item_list\":[{\"desc\":\"Sample Douyin Song\",\"author\":{\"nickname\":\"DouyinArtist\"},\"music\":{\"duration\":28,\"play_url\":{\"url_list\":[\"https://sf3-cdn-tos.douyinstatic.com/obj/ies-music/sample.mp3\"]}},\"video\":{\"duration\":28000,\"play_addr\":{\"url_list\":[\"https://aweme.snssdk.com/aweme/v1/playwm/?video_id=123\"]}}}]}}}}</script>";
+        AudioItem parsedSample = ttMgr.parseDouyinShareHtml(sampleRouterHtml, "7705979097955994916", "https://www.douyin.com/video/7705979097955994916");
+        require(parsedSample instanceof TikTokAudioTrack, "Douyin _ROUTER_DATA parser check failed");
+        require("https://sf3-cdn-tos.douyinstatic.com/obj/ies-music/sample.mp3".equals(((TikTokAudioTrack) parsedSample).getPlaybackUrl()), "Douyin music URL mismatch");
+        require(((TikTokAudioTrack) parsedSample).getFallbackUrl().contains("/play/?"), "Douyin playwm->play rewrite failed");
+
+        AudioItem dyBareItem = tt.loadItem(mgr, new AudioReference("https://douyin.com/PY8R5qFEc7o/", null));
+        require(dyBareItem instanceof TikTokAudioTrack, "Douyin bare short URL failed: " + dyBareItem);
+        showTrack("Douyin URL (bare douyin.com)", (AudioTrack) dyBareItem, ((TikTokAudioTrack) dyBareItem).getPlaybackUrl());
+        AudioItem dyShortItem = tt.loadItem(mgr, new AudioReference("https://v.douyin.com/PY8R5qFEc7o/", null));
+        require(dyShortItem instanceof TikTokAudioTrack, "Douyin v.douyin URL failed: " + dyShortItem);
+        showTrack("Douyin URL (v.douyin.com)", (AudioTrack) dyShortItem, ((TikTokAudioTrack) dyShortItem).getPlaybackUrl());
+
+        List<String> dyUrls = ttMgr.searchBingDouyinUrls("nhac hoa", 5);
         require(!dyUrls.isEmpty(), "Douyin Bing discovery returned empty");
         System.out.printf("  [OK] Douyin search URLs discovered=%d -> first=%s%n", dyUrls.size(), dyUrls.get(0));
         AudioItem dySearch = tt.loadItem(mgr, new AudioReference("douyinsearch:nhac hoa", null));
