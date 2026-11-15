@@ -142,13 +142,6 @@ plugins:
       - 'dzsearch:%QUERY%'
       - 'ytsearch:%QUERY%'
 
-  ncs:
-    enabled: true
-    searchLimit: 10
-    playlistLoadLimit: 50
-    providers:
-      - 'ytsearch:%QUERY% NCS'
-
   instagram:
     enabled: true
     preferAudioDash: true

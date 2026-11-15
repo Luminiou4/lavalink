@@ -6,10 +6,6 @@ import com.sedmelluq.discord.lavaplayer.track.AudioPlaylist;
 import com.sedmelluq.discord.lavaplayer.track.AudioReference;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo;
-import dev.lavalink.ncs.NcsAudioSourceManager;
-import dev.lavalink.ncs.NcsAudioTrack;
-import dev.lavalink.ncs.NcsConfig;
-import dev.lavalink.ncs.NcsPlugin;
 import dev.lavalink.nhaccuatui.NhacCuaTuiAudioSourceManager;
 import dev.lavalink.nhaccuatui.NhacCuaTuiAudioTrack;
 import dev.lavalink.nhaccuatui.NhacCuaTuiConfig;
@@ -74,13 +70,11 @@ public class SmokeAll {
 
         new ZingMp3Plugin(new ZingMp3Config()).configure(mgr);
         new NhacCuaTuiPlugin(new NhacCuaTuiConfig()).configure(mgr);
-        new NcsPlugin(new NcsConfig()).configure(mgr);
 
-        require(mgr.sources.size() == 3, "Expected 3 registered sources, got " + mgr.sources.size());
+        require(mgr.sources.size() == 2, "Expected 2 registered sources, got " + mgr.sources.size());
 
         ZingMp3AudioSourceManager zing = (ZingMp3AudioSourceManager) mgr.sources.get(0);
         NhacCuaTuiAudioSourceManager nct = (NhacCuaTuiAudioSourceManager) mgr.sources.get(1);
-        NcsAudioSourceManager ncs = (NcsAudioSourceManager) mgr.sources.get(2);
 
         System.out.println("=== 1. ZING MP3 ===");
         AudioItem zSearch = zing.loadItem(mgr, new AudioReference("zmp3search:lac troi", null));
@@ -131,26 +125,6 @@ public class SmokeAll {
         describeItem("nct artist url", nArtist);
         require(nArtist instanceof AudioPlaylist nar && !nar.getTracks().isEmpty(), "NCT artist returned no tracks");
 
-        System.out.println("\n=== 3. NCS ===");
-        AudioItem cSearch = ncs.loadItem(mgr, new AudioReference("ncssearch:on & on", null));
-        describeItem("ncssearch:on & on", cSearch);
-        require(cSearch instanceof AudioPlaylist cp && !cp.getTracks().isEmpty(), "NCS search returned no tracks");
-
-        AudioItem cTrack = ncs.loadItem(mgr, new AudioReference("https://ncs.io/EYESONUS", null));
-        describeItem("ncs track url", cTrack);
-        require(cTrack instanceof NcsAudioTrack, "NCS track URL did not resolve NcsAudioTrack");
-        String cStream = ((NcsAudioTrack) cTrack).getStreamUrl();
-        System.out.println("  [NCS STREAM] -> " + cStream);
-        require(cStream != null && cStream.startsWith("http"), "NCS stream URL missing");
-
-        AudioItem cArtist = ncs.loadItem(mgr, new AudioReference("https://ncs.io/artist/73/cartoon", null));
-        describeItem("ncs artist url", cArtist);
-        require(cArtist instanceof AudioPlaylist ca && !ca.getTracks().isEmpty(), "NCS artist returned no tracks");
-
-        AudioItem cCatalog = ncs.loadItem(mgr, new AudioReference("ncsmusic:", null));
-        describeItem("ncsmusic:", cCatalog);
-        require(cCatalog instanceof AudioPlaylist cc && !cc.getTracks().isEmpty(), "NCS catalog returned no tracks");
-
-        System.out.println("\nALL 3 PLUGINS SMOKE-TESTED SUCCESSFULLY!");
+        System.out.println("\nALL 2 PLUGINS SMOKE-TESTED SUCCESSFULLY!");
     }
 }

@@ -11,7 +11,7 @@ $stubFiles = Get-ChildItem -Path (Join-Path $root 'stubs') -Recurse -Filter '*.j
 & $javac --release 17 -encoding UTF-8 -d $stubsOut $stubFiles
 if ($LASTEXITCODE -ne 0) { throw "Failed compiling stubs" }
 
-foreach ($name in @('tiktok', 'tidal', 'zingmp3', 'nhaccuatui', 'ncs', 'instagram', 'facebook', 'threads', 'x')) {
+foreach ($name in @('tiktok', 'tidal', 'zingmp3', 'nhaccuatui', 'instagram', 'facebook', 'threads', 'x')) {
     $pluginDir = Join-Path $root $name
     $outDir = Join-Path $root "out\$name"
     if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
