@@ -1,0 +1,111 @@
+server:
+  port: 61586
+  address: 0.0.0.0
+  http2:
+    enabled: true
+
+lavalink:
+  plugins:
+    - dependency: "dev.lavalink.youtube:youtube-plugin:e41dd95f8bd134b51e75080fb28cc805fecb431a"
+      repository: "https://maven.lavalink.dev/snapshots"
+      snapshot: true
+    - dependency: "com.github.topi314.lavasrc:lavasrc-plugin:4.8.3"
+      repository: "https://maven.topi.wtf/releases"
+    - dependency: "com.github.topi314.sponsorblock:sponsorblock-plugin:3.0.1"
+      repository: "https://maven.topi.wtf/releases"
+
+  server:
+    password: "9gtE7I6N-wEIAs5hHXwp448vqu9zO92PEE7X-e0SSf8"
+    sources:
+      youtube: false
+      bandcamp: true
+      soundcloud: true
+      twitch: true
+      vimeo: true
+      nico: true
+      http: true
+      local: false
+    filters:
+      volume: true
+      equalizer: true
+      karaoke: true
+      timescale: true
+      tremolo: true
+      vibrato: true
+      distortion: true
+      rotation: true
+      channelMix: true
+      lowPass: true
+    bufferDurationMs: 400
+    frameBufferDurationMs: 5000
+    opusEncodingQuality: 10
+    resamplingQuality: HIGH
+    trackStuckThresholdMs: 10000
+    useSeekGhosting: true
+    playerUpdateInterval: 5
+    youtubePlaylistLoadLimit: 100
+    youtubeSearchEnabled: true
+    soundcloudSearchEnabled: true
+    gc-warnings: true
+
+plugins:
+  youtube:
+    enabled: true
+    allowSearch: true
+    allowDirectVideoIds: true
+    allowDirectPlaylistIds: true
+    oauth:
+      enabled: true
+      refreshToken: "1//03mYfU1lj53u7CgYIARAAGAMSNwF-L9IrZLwtyX0pH7xwt9pVbfCH9u8ixe9s2KhLXo2jzuF6c28d1Tv0wi2ZXiKfvxUIoW1izq8"
+      skipInitialization: true
+    clients:
+      - MUSIC
+      - ANDROID_VR
+      - WEB
+      - WEBEMBEDDED
+      - IOS
+      - TV
+      - ANDROID_MUSIC
+      - MWEB
+
+  lavasrc:
+    providers:
+      - 'ytsearch:"%ISRC%"'
+      - 'ytsearch:%QUERY%'
+      - 'scsearch:%QUERY%'
+    sources:
+      spotify: true
+      applemusic: false
+      deezer: true
+      yandexmusic: false
+      flowerytts: false
+      youtube: false
+    spotify:
+      clientId: "b9a4b5775f1847a2b072573589b530f7"
+      clientSecret: "682ef411fa5942d28bfe6c409e90f202"
+      countryCode: "VN"
+      playlistLoadLimit: 20
+      albumLoadLimit: 20
+      resolveArtistsInSearch: true
+    deezer:
+      masterDecryptionKey: "g4el58wc0zvf9na1"
+      arl: "9d59532afaba3a4f06df97353dc9021e8d06dc0db56bc42da9bc024fc894ea1c0caff0ea33d11c31c39d321957187bdc5f1751c690ef2f719f2451526ee6cf5f118167bc3ff6fea8bb3bf357833a09386b20a88415401a24ea97a511f511c500"
+      formats:
+        - "FLAC"
+        - "MP3_320"
+        - "MP3_128"
+
+  sponsorblock:
+    categories:
+      - "sponsor"
+      - "intro"
+      - "outro"
+      - "music_offtopic"
+      - "selfpromo"
+
+logging:
+  file:
+    path: ./logs/
+  level:
+    root: INFO
+    lavalink: INFO
