@@ -166,7 +166,7 @@ public class TidalAudioTrack extends DelegatedAudioTrack {
         });
 
         try {
-            AudioItem item = cf.get(15, TimeUnit.SECONDS);
+            AudioItem item = cf.get(10, TimeUnit.SECONDS);
             return (item instanceof AudioTrack) ? (AudioTrack) item : null;
         } catch (Exception e) {
             log.debug("Mirror query '{}' timed out or interrupted: {}", identifier, e.getMessage());

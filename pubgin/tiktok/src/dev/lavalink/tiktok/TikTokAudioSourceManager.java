@@ -11,14 +11,18 @@ import com.sedmelluq.discord.lavaplayer.track.AudioReference;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo;
 import com.sedmelluq.discord.lavaplayer.track.BasicAudioPlaylist;
+import org.apache.http.HttpRequestInterceptor;
+import org.apache.http.client.config.RequestConfig;
+import org.apache.http.config.SocketConfig;
+import org.apache.http.impl.client.DefaultHttpRequestRetryHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
-import java.io.InputStreamReader;
+import java.io.InputStream;
 import java.net.CookieManager;
 import java.net.CookiePolicy;
 import java.net.HttpURLConnection;
@@ -39,9 +43,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 
 public class TikTokAudioSourceManager implements AudioSourceManager {
     private static final Logger log = LoggerFactory.getLogger(TikTokAudioSourceManager.class);
@@ -73,6 +80,7 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
 
     public TikTokAudioSourceManager(AudioPlayerManager manager) {
         this.httpAudioSourceManager = new HttpAudioSourceManager();
+        configureStreamingHttp(this.httpAudioSourceManager, "https://www.tiktok.com/");
         this.cookieManager = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
         this.httpClient = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_2)
@@ -83,6 +91,35 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
         if (manager != null) {
             this.audioPlayerManagerRef.set(manager);
         }
+    }
+
+    private static void configureStreamingHttp(HttpAudioSourceManager httpMgr, String referer) {
+        httpMgr.configureRequests(req -> RequestConfig.copy(req)
+                .setConnectTimeout(10_000)
+                .setConnectionRequestTimeout(10_000)
+                .setSocketTimeout(20_000)
+                .build());
+        httpMgr.configureBuilder(builder -> {
+            builder.setUserAgent(USER_AGENT)
+                    .setMaxConnTotal(64)
+                    .setMaxConnPerRoute(16)
+                    .setDefaultSocketConfig(SocketConfig.custom()
+                            .setSoTimeout(20_000)
+                            .setRcvBufSize(65_536)
+                            .setSndBufSize(65_536)
+                            .setTcpNoDelay(true)
+                            .setSoKeepAlive(true)
+                            .build())
+                    .setRetryHandler(new DefaultHttpRequestRetryHandler(3, true))
+                    .addInterceptorFirst((HttpRequestInterceptor) (request, context) -> {
+                        if (!request.containsHeader("Referer")) {
+                            request.addHeader("Referer", referer);
+                        }
+                        if (!request.containsHeader("Accept")) {
+                            request.addHeader("Accept", "*/*");
+                        }
+                    });
+        });
     }
 
     public HttpAudioSourceManager getHttpAudioSourceManager() {
@@ -532,7 +569,7 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
                 @Override public void noMatches() { cf.complete(null); }
                 @Override public void loadFailed(FriendlyException exception) { cf.complete(null); }
             });
-            return cf.get();
+            return cf.get(12, TimeUnit.SECONDS);
         } catch (Exception e) {
             return null;
         }
@@ -681,30 +718,46 @@ public class TikTokAudioSourceManager implements AudioSourceManager {
     }
 
     private String fetchUrlString(String endpoint, String referer, String ua) throws IOException {
-        URL url = new URL(endpoint);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setRequestMethod("GET");
-        conn.setConnectTimeout(8000);
-        conn.setReadTimeout(10000);
-        conn.setRequestProperty("User-Agent", ua);
-        conn.setRequestProperty("Accept", "application/json, text/html, text/plain, */*");
-        if (referer != null && !referer.isEmpty()) {
-            conn.setRequestProperty("Referer", referer);
-        }
-
-        int status = conn.getResponseCode();
-        if (status >= 400) {
-            throw new IOException("HTTP status " + status);
-        }
-
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                sb.append(line);
+        try {
+            HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(endpoint))
+                    .timeout(Duration.ofSeconds(12))
+                    .header("User-Agent", ua)
+                    .header("Accept", "application/json, text/html, text/plain, */*")
+                    .header("Accept-Encoding", "gzip, deflate");
+            if (referer != null && !referer.isEmpty()) {
+                req.header("Referer", referer);
             }
+            HttpResponse<InputStream> resp = httpClient.send(req.GET().build(), HttpResponse.BodyHandlers.ofInputStream());
+            int status = resp.statusCode();
+            String enc = resp.headers().firstValue("Content-Encoding").orElse("").toLowerCase(Locale.ROOT);
+            String body = readDecodedStream(resp.body(), enc);
+            if (status >= 400) {
+                throw new IOException("HTTP status " + status);
+            }
+            return body;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted fetching " + endpoint, ie);
         }
-        return sb.toString();
+    }
+
+    private static String readDecodedStream(InputStream rawIn, String contentEncoding) throws IOException {
+        if (rawIn == null) return "";
+        InputStream in = rawIn;
+        if (contentEncoding.contains("gzip")) {
+            in = new GZIPInputStream(rawIn);
+        } else if (contentEncoding.contains("deflate")) {
+            in = new InflaterInputStream(rawIn);
+        }
+        try (InputStream stream = in) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = stream.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        }
     }
 
     private static String normalizeMediaUrl(String raw) {

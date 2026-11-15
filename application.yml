@@ -36,17 +36,21 @@ lavalink:
       rotation: true
       channelMix: true
       lowPass: true
-    bufferDurationMs: 400
-    frameBufferDurationMs: 5000
-    opusEncodingQuality: 10
-    resamplingQuality: HIGH
-    trackStuckThresholdMs: 10000
+    bufferDurationMs: 600
+    frameBufferDurationMs: 12000
+    opusEncodingQuality: 9
+    resamplingQuality: MEDIUM
+    trackStuckThresholdMs: 15000
     useSeekGhosting: true
     playerUpdateInterval: 5
     youtubePlaylistLoadLimit: 100
     youtubeSearchEnabled: true
     soundcloudSearchEnabled: true
     gc-warnings: true
+    timeouts:
+      connectTimeoutMs: 10000
+      connectionRequestTimeoutMs: 10000
+      socketTimeoutMs: 20000
 
 plugins:
   youtube:
@@ -127,7 +131,8 @@ plugins:
     searchLimit: 10
     playlistLoadLimit: 100
     artistLoadLimit: 40
-    preferredQuality: "320"
+    preferredQuality: "lossless"
+    preferLossless: true
     providers:
       - 'dzsearch:%QUERY%'
       - 'ytsearch:%QUERY%'

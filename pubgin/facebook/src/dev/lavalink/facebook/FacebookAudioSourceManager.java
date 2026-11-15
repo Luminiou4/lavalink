@@ -10,12 +10,18 @@ import com.sedmelluq.discord.lavaplayer.track.AudioPlaylist;
 import com.sedmelluq.discord.lavaplayer.track.AudioReference;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo;
+import org.apache.http.HttpRequestInterceptor;
+import org.apache.http.client.config.RequestConfig;
+import org.apache.http.config.SocketConfig;
+import org.apache.http.impl.client.DefaultHttpRequestRetryHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -25,9 +31,12 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 
 public class FacebookAudioSourceManager implements AudioSourceManager {
     private static final Logger log = LoggerFactory.getLogger(FacebookAudioSourceManager.class);
@@ -54,6 +63,31 @@ public class FacebookAudioSourceManager implements AudioSourceManager {
     public FacebookAudioSourceManager(FacebookConfig config, AudioPlayerManager manager) {
         this.config = config != null ? config : new FacebookConfig();
         this.httpAudioSourceManager = new HttpAudioSourceManager();
+        this.httpAudioSourceManager.configureRequests(req -> RequestConfig.copy(req)
+                .setConnectTimeout(10_000)
+                .setConnectionRequestTimeout(10_000)
+                .setSocketTimeout(20_000)
+                .build());
+        this.httpAudioSourceManager.configureBuilder(builder -> builder
+                .setUserAgent(USER_AGENT)
+                .setMaxConnTotal(64)
+                .setMaxConnPerRoute(16)
+                .setDefaultSocketConfig(SocketConfig.custom()
+                        .setSoTimeout(20_000)
+                        .setRcvBufSize(65_536)
+                        .setSndBufSize(65_536)
+                        .setTcpNoDelay(true)
+                        .setSoKeepAlive(true)
+                        .build())
+                .setRetryHandler(new DefaultHttpRequestRetryHandler(3, true))
+                .addInterceptorFirst((HttpRequestInterceptor) (request, context) -> {
+                    if (!request.containsHeader("Referer")) {
+                        request.addHeader("Referer", "https://www.facebook.com/");
+                    }
+                    if (!request.containsHeader("Accept")) {
+                        request.addHeader("Accept", "*/*");
+                    }
+                }));
         if (manager != null) {
             this.audioPlayerManagerRef.set(manager);
         }
@@ -112,7 +146,7 @@ public class FacebookAudioSourceManager implements AudioSourceManager {
                     @Override public void noMatches() { cf.complete(null); }
                     @Override public void loadFailed(FriendlyException exception) { cf.complete(null); }
                 });
-                AudioItem res = cf.get();
+                AudioItem res = cf.get(12, TimeUnit.SECONDS);
                 if (res != null) return res;
             } catch (Exception ignored) {}
         }
@@ -220,6 +254,7 @@ public class FacebookAudioSourceManager implements AudioSourceManager {
     }
 
     private final HttpClient httpClient = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_2)
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(10))
             .build();
@@ -231,20 +266,42 @@ public class FacebookAudioSourceManager implements AudioSourceManager {
                     .header("User-Agent", USER_AGENT)
                     .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                     .header("Accept-Language", "en-US,en;q=0.9")
+                    .header("Accept-Encoding", "gzip, deflate")
                     .header("Sec-Fetch-Dest", "document")
                     .header("Sec-Fetch-Mode", "navigate")
                     .header("Sec-Fetch-Site", "none")
                     .header("Upgrade-Insecure-Requests", "1")
                     .GET()
                     .build();
-            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+            String enc = resp.headers().firstValue("Content-Encoding").orElse("").toLowerCase(Locale.ROOT);
+            String body = readDecodedStream(resp.body(), enc);
             if (resp.statusCode() >= 400) {
                 throw new IOException("HTTP " + resp.statusCode() + " on " + resp.uri());
             }
-            return new String[]{resp.uri().toString(), resp.body()};
+            return new String[]{resp.uri().toString(), body};
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted fetching " + startUrl, ie);
+        }
+    }
+
+    private static String readDecodedStream(InputStream rawIn, String contentEncoding) throws IOException {
+        if (rawIn == null) return "";
+        InputStream in = rawIn;
+        if (contentEncoding.contains("gzip")) {
+            in = new GZIPInputStream(rawIn);
+        } else if (contentEncoding.contains("deflate")) {
+            in = new InflaterInputStream(rawIn);
+        }
+        try (InputStream stream = in) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = stream.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
         }
     }
 

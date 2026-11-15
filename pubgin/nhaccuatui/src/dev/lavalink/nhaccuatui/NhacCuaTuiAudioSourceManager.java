@@ -9,6 +9,10 @@ import com.sedmelluq.discord.lavaplayer.track.AudioReference;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo;
 import com.sedmelluq.discord.lavaplayer.track.BasicAudioPlaylist;
+import org.apache.http.HttpRequestInterceptor;
+import org.apache.http.client.config.RequestConfig;
+import org.apache.http.config.SocketConfig;
+import org.apache.http.impl.client.DefaultHttpRequestRetryHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -17,10 +21,15 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.CookieManager;
+import java.net.CookiePolicy;
+import java.net.URI;
 import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -29,10 +38,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 
 public class NhacCuaTuiAudioSourceManager implements AudioSourceManager {
     private static final Logger log = LoggerFactory.getLogger(NhacCuaTuiAudioSourceManager.class);
@@ -59,21 +73,79 @@ public class NhacCuaTuiAudioSourceManager implements AudioSourceManager {
             Pattern.CASE_INSENSITIVE
     );
 
+    private static final long STREAM_CACHE_TTL_MS = 240_000L;
+    private static final int STREAM_CACHE_MAX = 500;
+
+    private static final class CachedStreams {
+        final List<String> urls;
+        final long expiresAtMs;
+
+        CachedStreams(List<String> urls, long expiresAtMs) {
+            this.urls = urls;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
     private final NhacCuaTuiConfig config;
     private final HttpAudioSourceManager httpAudioSourceManager;
+    private final HttpClient httpClient;
+    private final ConcurrentHashMap<String, CachedStreams> streamCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<List<String>>> inflightStreams = new ConcurrentHashMap<>();
+    private final ExecutorService prefetchExecutor = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "nct-prefetch");
+        t.setDaemon(true);
+        return t;
+    });
     private final AtomicReference<AudioPlayerManager> audioPlayerManagerRef = new AtomicReference<>();
 
     public NhacCuaTuiAudioSourceManager(NhacCuaTuiConfig config, AudioPlayerManager manager) {
         this.config = config != null ? config : new NhacCuaTuiConfig();
         this.httpAudioSourceManager = new HttpAudioSourceManager();
+        configureStreamingHttp(this.httpAudioSourceManager, BASE_URL + "/");
+        this.httpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_2)
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .cookieHandler(new CookieManager(null, CookiePolicy.ACCEPT_ALL))
+                .connectTimeout(Duration.ofSeconds(10))
+                .build();
         if (manager != null) {
             this.audioPlayerManagerRef.set(manager);
         }
     }
 
+    private static void configureStreamingHttp(HttpAudioSourceManager httpMgr, String referer) {
+        httpMgr.configureRequests(req -> RequestConfig.copy(req)
+                .setConnectTimeout(10_000)
+                .setConnectionRequestTimeout(10_000)
+                .setSocketTimeout(20_000)
+                .build());
+        httpMgr.configureBuilder(builder -> {
+            builder.setUserAgent(USER_AGENT)
+                    .setMaxConnTotal(64)
+                    .setMaxConnPerRoute(16)
+                    .setDefaultSocketConfig(SocketConfig.custom()
+                            .setSoTimeout(20_000)
+                            .setRcvBufSize(65_536)
+                            .setSndBufSize(65_536)
+                            .setTcpNoDelay(true)
+                            .setSoKeepAlive(true)
+                            .build())
+                    .setRetryHandler(new DefaultHttpRequestRetryHandler(3, true))
+                    .addInterceptorFirst((HttpRequestInterceptor) (request, context) -> {
+                        if (!request.containsHeader("Referer")) {
+                            request.addHeader("Referer", referer);
+                        }
+                        if (!request.containsHeader("Accept")) {
+                            request.addHeader("Accept", "*/*");
+                        }
+                    });
+        });
+    }
+
     public HttpAudioSourceManager getHttpAudioSourceManager() { return httpAudioSourceManager; }
     public AudioPlayerManager getAudioPlayerManager() { return audioPlayerManagerRef.get(); }
     public List<String> getProviders() { return config.getProviders(); }
+    public boolean isPreferFlac() { return config.isPreferFlac(); }
 
     @Override
     public String getSourceName() {
@@ -171,6 +243,7 @@ public class NhacCuaTuiAudioSourceManager implements AudioSourceManager {
         }
         String name = firstNonBlank(asString(detail.get("name")), asString(detail.get("title")), "NhacCuaTui Playlist");
         List<AudioTrack> tracks = buildTrackList(asList(detail.get("listSong")), Math.max(1, config.getPlaylistLoadLimit()));
+        prefetchTopTrack(tracks);
         return tracks.isEmpty() ? AudioReference.NO_TRACK : new BasicAudioPlaylist(name, tracks, null, false);
     }
 
@@ -181,6 +254,7 @@ public class NhacCuaTuiAudioSourceManager implements AudioSourceManager {
         if (detail == null) return AudioReference.NO_TRACK;
         String name = firstNonBlank(asString(detail.get("name")), asString(detail.get("fullName")), "NhacCuaTui Artist");
         List<AudioTrack> tracks = buildTrackList(asList(detail.get("listSong")), Math.max(1, config.getArtistLoadLimit()));
+        prefetchTopTrack(tracks);
         return tracks.isEmpty() ? AudioReference.NO_TRACK : new BasicAudioPlaylist(name + " - NhacCuaTui", tracks, null, false);
     }
 
@@ -191,55 +265,121 @@ public class NhacCuaTuiAudioSourceManager implements AudioSourceManager {
         Map<String, Object> resData = asMap(resObj != null ? resObj.get("data") : null);
         List<Object> songs = asList(resData != null ? resData.get("songs") : null);
         List<AudioTrack> tracks = buildTrackList(songs, Math.max(1, config.getSearchLimit()));
+        prefetchTopTrack(tracks);
         return tracks.isEmpty() ? AudioReference.NO_TRACK : new BasicAudioPlaylist("NhacCuaTui Search: " + query, tracks, null, true);
     }
 
+    private void prefetchTopTrack(List<AudioTrack> tracks) {
+        if (tracks == null || tracks.isEmpty()) return;
+        String key = tracks.get(0).getInfo().identifier;
+        if (key == null || key.isEmpty() || getCachedStreamUrls(key) != null) return;
+        try {
+            prefetchExecutor.execute(() -> getStreamUrls(key, false));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private List<String> getCachedStreamUrls(String key) {
+        CachedStreams cached = streamCache.get(key);
+        if (cached != null && System.currentTimeMillis() < cached.expiresAtMs && !cached.urls.isEmpty()) {
+            return new ArrayList<>(cached.urls);
+        }
+        return null;
+    }
+
     public List<String> fetchFreshStreamUrls(String key) {
+        return getStreamUrls(key, false);
+    }
+
+    public List<String> getStreamUrls(String key, boolean bypassCache) {
+        if (key == null || key.isEmpty()) return new ArrayList<>();
+        if (!bypassCache) {
+            List<String> hit = getCachedStreamUrls(key);
+            if (hit != null) return hit;
+        }
+        CompletableFuture<List<String>> created = new CompletableFuture<>();
+        CompletableFuture<List<String>> active = inflightStreams.putIfAbsent(key, created);
+        if (active != null) {
+            try {
+                return new ArrayList<>(active.get());
+            } catch (Exception e) {
+                return new ArrayList<>();
+            }
+        }
         List<String> out = new ArrayList<>();
         try {
             Map<String, Object> data = fetchNuxtDataSection(BASE_URL + "/song/" + urlEncode(key));
-            if (data == null) return out;
-            Map<String, Object> detail = asMap(data.get("dataDetail:" + key));
-            if (detail == null) detail = findDetailMap(data, "dataDetail:");
-            if (detail == null) return out;
-
-            List<Object> streamList = asList(detail.get("streamURL"));
-            if (streamList == null) return out;
-
-            String flacUrl = "";
-            String hqUrl = "";
-            String stdUrl = "";
-            List<String> extraUrls = new ArrayList<>();
-
-            for (Object itemObj : streamList) {
-                Map<String, Object> item = asMap(itemObj);
-                if (item == null) continue;
-                boolean onlyVip = Boolean.TRUE.equals(item.get("onlyVIP"));
-                long status = asLong(item.get("status"), 1L);
-                String stream = asString(item.get("stream"));
-                String type = asString(item.get("type")).toLowerCase(Locale.ROOT);
-                if (onlyVip || status != 1L || (!stream.startsWith("http://") && !stream.startsWith("https://"))) {
-                    continue;
-                }
-                if ("lossless".equals(type) || stream.contains(".flac")) {
-                    flacUrl = stream;
-                } else if ("320".equals(type) || stream.contains("_hq.mp3")) {
-                    hqUrl = stream;
-                } else if ("128".equals(type)) {
-                    stdUrl = stream;
-                } else {
-                    extraUrls.add(stream);
-                }
+            if (data != null) {
+                Map<String, Object> detail = asMap(data.get("dataDetail:" + key));
+                if (detail == null) detail = findDetailMap(data, "dataDetail:");
+                out = extractStreamUrlsFromDetail(detail);
+                cacheStreamUrls(key, out);
             }
-
-            if (config.isPreferFlac() && !flacUrl.isEmpty()) out.add(flacUrl);
-            if (!hqUrl.isEmpty()) out.add(hqUrl);
-            if (!stdUrl.isEmpty()) out.add(stdUrl);
-            if (!config.isPreferFlac() && !flacUrl.isEmpty()) out.add(flacUrl);
-            out.addAll(extraUrls);
+            return new ArrayList<>(out);
         } catch (Exception e) {
             log.debug("Failed to extract NCT stream URLs for {}: {}", key, e.getMessage());
+            return new ArrayList<>();
+        } finally {
+            created.complete(out);
+            inflightStreams.remove(key, created);
         }
+    }
+
+    public void invalidateStreamCache(String key) {
+        if (key != null && !key.isEmpty()) {
+            streamCache.remove(key);
+        }
+    }
+
+    private void cacheStreamUrls(String key, List<String> urls) {
+        if (key == null || key.isEmpty() || urls == null || urls.isEmpty()) return;
+        if (streamCache.size() >= STREAM_CACHE_MAX) {
+            long now = System.currentTimeMillis();
+            streamCache.entrySet().removeIf(e -> now >= e.getValue().expiresAtMs);
+            if (streamCache.size() >= STREAM_CACHE_MAX) {
+                streamCache.clear();
+            }
+        }
+        streamCache.put(key, new CachedStreams(new ArrayList<>(urls), System.currentTimeMillis() + STREAM_CACHE_TTL_MS));
+    }
+
+    private List<String> extractStreamUrlsFromDetail(Map<String, Object> detail) {
+        List<String> out = new ArrayList<>();
+        if (detail == null) return out;
+        List<Object> streamList = asList(detail.get("streamURL"));
+        if (streamList == null) return out;
+
+        String flacUrl = "";
+        String hqUrl = "";
+        String stdUrl = "";
+        List<String> extraUrls = new ArrayList<>();
+
+        for (Object itemObj : streamList) {
+            Map<String, Object> item = asMap(itemObj);
+            if (item == null) continue;
+            boolean onlyVip = Boolean.TRUE.equals(item.get("onlyVIP"));
+            long status = asLong(item.get("status"), 1L);
+            String stream = asString(item.get("stream"));
+            String type = asString(item.get("type")).toLowerCase(Locale.ROOT);
+            if (onlyVip || status != 1L || (!stream.startsWith("http://") && !stream.startsWith("https://"))) {
+                continue;
+            }
+            if ("lossless".equals(type) || stream.contains(".flac")) {
+                flacUrl = stream;
+            } else if ("320".equals(type) || stream.contains("_hq.mp3")) {
+                hqUrl = stream;
+            } else if ("128".equals(type)) {
+                stdUrl = stream;
+            } else {
+                extraUrls.add(stream);
+            }
+        }
+
+        if (config.isPreferFlac() && !flacUrl.isEmpty()) out.add(flacUrl);
+        if (!hqUrl.isEmpty()) out.add(hqUrl);
+        if (!stdUrl.isEmpty()) out.add(stdUrl);
+        if (!config.isPreferFlac() && !flacUrl.isEmpty()) out.add(flacUrl);
+        out.addAll(extraUrls);
         return out;
     }
 
@@ -266,6 +406,11 @@ public class NhacCuaTuiAudioSourceManager implements AudioSourceManager {
         long durationMs = durationSec > 0 ? durationSec * 1000L : 0L;
         String artwork = firstNonBlank(asString(song.get("image")), asString(song.get("bgImage")));
         String uri = BASE_URL + "/song/" + key;
+
+        List<String> embeddedStreams = extractStreamUrlsFromDetail(song);
+        if (!embeddedStreams.isEmpty()) {
+            cacheStreamUrls(key, embeddedStreams);
+        }
 
         AudioTrackInfo info = new AudioTrackInfo(
                 title,
@@ -316,37 +461,46 @@ public class NhacCuaTuiAudioSourceManager implements AudioSourceManager {
         return root != null ? asMap(root.get("data")) : null;
     }
 
-    private static String httpGetString(String urlStr) throws IOException {
-        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setRequestMethod("GET");
-        conn.setInstanceFollowRedirects(true);
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(15000);
-        conn.setRequestProperty("User-Agent", USER_AGENT);
-        conn.setRequestProperty("Accept", "text/html,application/xhtml+xml");
-        conn.setRequestProperty("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8");
-        conn.setRequestProperty("Accept-Encoding", "gzip");
-
-        int code = conn.getResponseCode();
-        InputStream in = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
-        if (in == null) return "";
-        String enc = conn.getContentEncoding();
-        if (enc != null && enc.toLowerCase(Locale.ROOT).contains("gzip")) {
-            in = new GZIPInputStream(in);
+    private String httpGetString(String urlStr) throws IOException {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(urlStr))
+                    .timeout(Duration.ofSeconds(12))
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
+                    .header("Accept-Encoding", "gzip, deflate")
+                    .GET()
+                    .build();
+            HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+            int code = resp.statusCode();
+            String enc = resp.headers().firstValue("Content-Encoding").orElse("").toLowerCase(Locale.ROOT);
+            String body = readDecodedStream(resp.body(), enc);
+            if (code == 404) return "";
+            if (code >= 400) throw new IOException("NCT HTTP " + code + " for " + urlStr);
+            return body;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted fetching " + urlStr, ie);
         }
-        String body;
+    }
+
+    private static String readDecodedStream(InputStream rawIn, String contentEncoding) throws IOException {
+        if (rawIn == null) return "";
+        InputStream in = rawIn;
+        if (contentEncoding.contains("gzip")) {
+            in = new GZIPInputStream(rawIn);
+        } else if (contentEncoding.contains("deflate")) {
+            in = new InflaterInputStream(rawIn);
+        }
         try (InputStream stream = in) {
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
+            byte[] buf = new byte[8192];
             int n;
             while ((n = stream.read(buf)) != -1) {
                 baos.write(buf, 0, n);
             }
-            body = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
         }
-        if (code == 404) return "";
-        if (code >= 400) throw new IOException("NCT HTTP " + code + " for " + urlStr);
-        return body;
     }
 
     private static final class NuxtDecoder {
@@ -456,6 +610,7 @@ public class NhacCuaTuiAudioSourceManager implements AudioSourceManager {
         return new NhacCuaTuiAudioTrack(trackInfo, this);
     }
     @Override public void shutdown() {
+        prefetchExecutor.shutdownNow();
         httpAudioSourceManager.shutdown();
     }
 

@@ -11,17 +11,18 @@ import com.sedmelluq.discord.lavaplayer.track.BasicAudioPlaylist;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
@@ -32,6 +33,8 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 
 public class TidalAudioSourceManager implements AudioSourceManager {
     private static final Logger log = LoggerFactory.getLogger(TidalAudioSourceManager.class);
@@ -57,6 +60,7 @@ public class TidalAudioSourceManager implements AudioSourceManager {
     );
 
     private final TidalConfig config;
+    private final HttpClient httpClient;
     private final AtomicReference<AudioPlayerManager> audioPlayerManagerRef = new AtomicReference<>();
     private final Object tokenLock = new Object();
 
@@ -65,6 +69,11 @@ public class TidalAudioSourceManager implements AudioSourceManager {
 
     public TidalAudioSourceManager(TidalConfig config, AudioPlayerManager manager) {
         this.config = config != null ? config : new TidalConfig();
+        this.httpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_2)
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .connectTimeout(Duration.ofSeconds(10))
+                .build();
         if (manager != null) {
             this.audioPlayerManagerRef.set(manager);
         }
@@ -805,27 +814,19 @@ public class TidalAudioSourceManager implements AudioSourceManager {
             }
 
             String basic = Base64.getEncoder().encodeToString((clientId + ":" + clientSecret).getBytes(StandardCharsets.UTF_8));
-            HttpURLConnection conn = (HttpURLConnection) new URL(TOKEN_ENDPOINT).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(15000);
-            conn.setRequestProperty("Authorization", "Basic " + basic);
-            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-            conn.setRequestProperty("User-Agent", USER_AGENT);
-
-            byte[] payload = "grant_type=client_credentials".getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(payload);
+            HttpResponse tokenResp = executeClientRequest(
+                    "POST",
+                    TOKEN_ENDPOINT,
+                    "Basic " + basic,
+                    "application/x-www-form-urlencoded",
+                    "application/json",
+                    "grant_type=client_credentials"
+            );
+            if (tokenResp.status >= 400) {
+                throw new IOException("Tidal OAuth2 HTTP " + tokenResp.status + ": " + tokenResp.body);
             }
 
-            int status = conn.getResponseCode();
-            String body = readStream(status >= 400 ? conn.getErrorStream() : conn.getInputStream());
-            if (status >= 400) {
-                throw new IOException("Tidal OAuth2 HTTP " + status + ": " + body);
-            }
-
-            Map<String, Object> json = asMap(SimpleJson.parse(body));
+            Map<String, Object> json = asMap(SimpleJson.parse(tokenResp.body));
             String token = json != null ? asString(json.get("access_token")) : "";
             long expiresIn = json != null ? asLong(json.get("expires_in"), 3600L) : 3600L;
             if (token.isEmpty()) {
@@ -851,47 +852,72 @@ public class TidalAudioSourceManager implements AudioSourceManager {
     }
 
     private HttpResponse httpRequest(String method, String endpoint, String bearerToken, String bodyPayload) throws IOException {
-        HttpURLConnection conn = (HttpURLConnection) new URL(endpoint).openConnection();
-        conn.setRequestMethod(method);
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(15000);
-        conn.setRequestProperty("User-Agent", USER_AGENT);
-        conn.setRequestProperty("Accept", "application/vnd.api+json, application/json");
-        if (bearerToken != null && !bearerToken.isEmpty()) {
-            conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
-        }
-        if (bodyPayload != null) {
-            conn.setDoOutput(true);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(bodyPayload.getBytes(StandardCharsets.UTF_8));
-            }
-        }
-        int status = conn.getResponseCode();
-        long retryAfterMs = 1500L;
-        String retryHeader = conn.getHeaderField("Retry-After");
-        if (retryHeader != null) {
-            try {
-                retryAfterMs = Math.max(500L, Long.parseLong(retryHeader.trim()) * 1000L);
-            } catch (NumberFormatException ignored) {
-            }
-        }
-        String body = readStream(status >= 400 ? conn.getErrorStream() : conn.getInputStream());
-        return new HttpResponse(status, body, retryAfterMs);
+        String auth = (bearerToken != null && !bearerToken.isEmpty()) ? ("Bearer " + bearerToken) : null;
+        return executeClientRequest(method, endpoint, auth, null, "application/vnd.api+json, application/json", bodyPayload);
     }
 
-    private static String readStream(InputStream stream) throws IOException {
-        if (stream == null) {
+    private HttpResponse executeClientRequest(
+            String method,
+            String endpoint,
+            String authHeader,
+            String contentType,
+            String acceptHeader,
+            String bodyPayload
+    ) throws IOException {
+        try {
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(endpoint))
+                    .timeout(Duration.ofSeconds(15))
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", acceptHeader)
+                    .header("Accept-Encoding", "gzip, deflate");
+            if (authHeader != null && !authHeader.isEmpty()) {
+                reqBuilder.header("Authorization", authHeader);
+            }
+            if (contentType != null && !contentType.isEmpty()) {
+                reqBuilder.header("Content-Type", contentType);
+            }
+            HttpRequest.BodyPublisher publisher = (bodyPayload != null)
+                    ? HttpRequest.BodyPublishers.ofString(bodyPayload, StandardCharsets.UTF_8)
+                    : HttpRequest.BodyPublishers.noBody();
+            reqBuilder.method(method, publisher);
+
+            java.net.http.HttpResponse<InputStream> resp = httpClient.send(reqBuilder.build(), BodyHandlers.ofInputStream());
+            long retryAfterMs = 1500L;
+            String retryHeader = resp.headers().firstValue("Retry-After").orElse(null);
+            if (retryHeader != null) {
+                try {
+                    retryAfterMs = Math.max(500L, Long.parseLong(retryHeader.trim()) * 1000L);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            String enc = resp.headers().firstValue("Content-Encoding").orElse("").toLowerCase(Locale.ROOT);
+            String body = readStream(resp.body(), enc);
+            return new HttpResponse(resp.statusCode(), body, retryAfterMs);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted calling " + endpoint, ie);
+        }
+    }
+
+    private static String readStream(InputStream rawStream, String contentEncoding) throws IOException {
+        if (rawStream == null) {
             return "";
         }
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-            char[] buf = new char[4096];
-            int n;
-            while ((n = reader.read(buf)) != -1) {
-                sb.append(buf, 0, n);
-            }
+        InputStream stream = rawStream;
+        if (contentEncoding.contains("gzip")) {
+            stream = new GZIPInputStream(rawStream);
+        } else if (contentEncoding.contains("deflate")) {
+            stream = new InflaterInputStream(rawStream);
         }
-        return sb.toString();
+        try (InputStream in = stream) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        }
     }
 
     private static long parseIsoDurationMs(String iso) {

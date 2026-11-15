@@ -9,6 +9,10 @@ import com.sedmelluq.discord.lavaplayer.track.AudioReference;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo;
 import com.sedmelluq.discord.lavaplayer.track.BasicAudioPlaylist;
+import org.apache.http.HttpRequestInterceptor;
+import org.apache.http.client.config.RequestConfig;
+import org.apache.http.config.SocketConfig;
+import org.apache.http.impl.client.DefaultHttpRequestRetryHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -19,11 +23,16 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.CookieManager;
+import java.net.CookiePolicy;
+import java.net.URI;
 import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -34,11 +43,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 
 public class ZingMp3AudioSourceManager implements AudioSourceManager {
     private static final Logger log = LoggerFactory.getLogger(ZingMp3AudioSourceManager.class);
@@ -68,11 +81,44 @@ public class ZingMp3AudioSourceManager implements AudioSourceManager {
     );
 
     private static final List<String> HASHED_KEYS = Arrays.asList("ctime", "id", "type", "page", "count", "version");
+    private static final long STREAM_CACHE_DEFAULT_TTL_MS = 240_000L;
+    private static final int STREAM_CACHE_MAX = 500;
+    private static final Pattern EXPIRY_PARAM_PATTERN = Pattern.compile("(?:[?&~])exp=(\\d{9,13})");
+
+    public static final class StreamResult {
+        public final String url;
+        public final String quality;
+
+        public StreamResult(String url, String quality) {
+            this.url = url != null ? url : "";
+            this.quality = quality != null ? quality : "";
+        }
+
+        public boolean isPlayable() { return !url.isEmpty(); }
+        public boolean isLossless() { return "lossless".equalsIgnoreCase(quality); }
+    }
+
+    private static final class CachedStream {
+        final StreamResult result;
+        final long expiresAtMs;
+
+        CachedStream(StreamResult result, long expiresAtMs) {
+            this.result = result;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
 
     private final ZingMp3Config config;
     private final HttpAudioSourceManager httpAudioSourceManager;
+    private final HttpClient httpClient;
     private final AtomicReference<AudioPlayerManager> audioPlayerManagerRef = new AtomicReference<>();
-    private final ConcurrentHashMap<String, String> cookies = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CachedStream> streamCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<StreamResult>> inflightStreams = new ConcurrentHashMap<>();
+    private final ExecutorService prefetchExecutor = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "zmp3-prefetch");
+        t.setDaemon(true);
+        return t;
+    });
     private final Object sessionLock = new Object();
 
     private volatile boolean sessionReady = false;
@@ -82,14 +128,51 @@ public class ZingMp3AudioSourceManager implements AudioSourceManager {
     public ZingMp3AudioSourceManager(ZingMp3Config config, AudioPlayerManager manager) {
         this.config = config != null ? config : new ZingMp3Config();
         this.httpAudioSourceManager = new HttpAudioSourceManager();
+        configureStreamingHttp(this.httpAudioSourceManager, BASE_URL + "/");
+        this.httpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_2)
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .cookieHandler(new CookieManager(null, CookiePolicy.ACCEPT_ALL))
+                .connectTimeout(Duration.ofSeconds(10))
+                .build();
         if (manager != null) {
             this.audioPlayerManagerRef.set(manager);
         }
     }
 
+    private static void configureStreamingHttp(HttpAudioSourceManager httpMgr, String referer) {
+        httpMgr.configureRequests(req -> RequestConfig.copy(req)
+                .setConnectTimeout(10_000)
+                .setConnectionRequestTimeout(10_000)
+                .setSocketTimeout(20_000)
+                .build());
+        httpMgr.configureBuilder(builder -> {
+            builder.setUserAgent(USER_AGENT)
+                    .setMaxConnTotal(64)
+                    .setMaxConnPerRoute(16)
+                    .setDefaultSocketConfig(SocketConfig.custom()
+                            .setSoTimeout(20_000)
+                            .setRcvBufSize(65_536)
+                            .setSndBufSize(65_536)
+                            .setTcpNoDelay(true)
+                            .setSoKeepAlive(true)
+                            .build())
+                    .setRetryHandler(new DefaultHttpRequestRetryHandler(3, true))
+                    .addInterceptorFirst((HttpRequestInterceptor) (request, context) -> {
+                        if (!request.containsHeader("Referer")) {
+                            request.addHeader("Referer", referer);
+                        }
+                        if (!request.containsHeader("Accept")) {
+                            request.addHeader("Accept", "*/*");
+                        }
+                    });
+        });
+    }
+
     public HttpAudioSourceManager getHttpAudioSourceManager() { return httpAudioSourceManager; }
     public AudioPlayerManager getAudioPlayerManager() { return audioPlayerManagerRef.get(); }
     public List<String> getProviders() { return config.getProviders(); }
+    public boolean isPreferLossless() { return config.isPreferLossless(); }
 
     @Override
     public String getSourceName() {
@@ -171,7 +254,11 @@ public class ZingMp3AudioSourceManager implements AudioSourceManager {
             return AudioReference.NO_TRACK;
         }
         AudioTrack track = buildTrack(data);
-        return track != null ? track : AudioReference.NO_TRACK;
+        if (track == null) {
+            return AudioReference.NO_TRACK;
+        }
+        prefetchStreamAsync(track.getInfo().identifier);
+        return track;
     }
 
     public AudioItem loadPlaylist(String encodeId) throws IOException {
@@ -186,6 +273,7 @@ public class ZingMp3AudioSourceManager implements AudioSourceManager {
         Map<String, Object> songObj = asMap(data.get("song"));
         List<Object> items = asList(songObj != null ? songObj.get("items") : null);
         List<AudioTrack> tracks = buildTrackList(items, Math.max(1, config.getPlaylistLoadLimit()));
+        prefetchTopTrack(tracks);
         return tracks.isEmpty() ? AudioReference.NO_TRACK : new BasicAudioPlaylist(title, tracks, null, false);
     }
 
@@ -212,6 +300,7 @@ public class ZingMp3AudioSourceManager implements AudioSourceManager {
                 }
             }
         }
+        prefetchTopTrack(tracks);
         return tracks.isEmpty() ? AudioReference.NO_TRACK : new BasicAudioPlaylist(name + " - Zing MP3", tracks, null, false);
     }
 
@@ -221,6 +310,7 @@ public class ZingMp3AudioSourceManager implements AudioSourceManager {
         Map<String, Object> rtChart = asMap(data != null ? data.get("RTChart") : null);
         List<Object> items = asList(rtChart != null ? rtChart.get("items") : null);
         List<AudioTrack> tracks = buildTrackList(items, Math.max(1, config.getPlaylistLoadLimit()));
+        prefetchTopTrack(tracks);
         return tracks.isEmpty() ? AudioReference.NO_TRACK : new BasicAudioPlaylist("#zingchart Top Tracks", tracks, null, false);
     }
 
@@ -238,35 +328,136 @@ public class ZingMp3AudioSourceManager implements AudioSourceManager {
         if (tracks.isEmpty()) {
             return AudioReference.NO_TRACK;
         }
+        prefetchTopTrack(tracks);
         return new BasicAudioPlaylist("Zing MP3 Search: " + query, tracks, null, true);
     }
 
+    private void prefetchTopTrack(List<AudioTrack> tracks) {
+        if (tracks != null && !tracks.isEmpty()) {
+            prefetchStreamAsync(tracks.get(0).getInfo().identifier);
+        }
+    }
+
+    private void prefetchStreamAsync(String encodeId) {
+        if (encodeId == null || encodeId.isEmpty() || getCachedStream(encodeId) != null) {
+            return;
+        }
+        try {
+            prefetchExecutor.execute(() -> fetchStreamResult(encodeId, false));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private StreamResult getCachedStream(String encodeId) {
+        CachedStream cached = streamCache.get(encodeId);
+        if (cached != null && System.currentTimeMillis() < cached.expiresAtMs && cached.result.isPlayable()) {
+            return cached.result;
+        }
+        return null;
+    }
+
+    public void invalidateStreamCache(String encodeId) {
+        if (encodeId != null && !encodeId.isEmpty()) {
+            streamCache.remove(encodeId);
+        }
+    }
+
     public String fetchPlayableStreamUrl(String encodeId) {
+        return fetchStreamResult(encodeId, false).url;
+    }
+
+    public StreamResult fetchStreamResult(String encodeId) {
+        return fetchStreamResult(encodeId, false);
+    }
+
+    public StreamResult fetchStreamResult(String encodeId, boolean bypassCache) {
+        if (encodeId == null || encodeId.isEmpty()) {
+            return new StreamResult("", "");
+        }
+        if (!bypassCache) {
+            StreamResult hit = getCachedStream(encodeId);
+            if (hit != null) {
+                return hit;
+            }
+        }
+        CompletableFuture<StreamResult> created = new CompletableFuture<>();
+        CompletableFuture<StreamResult> active = inflightStreams.putIfAbsent(encodeId, created);
+        if (active != null) {
+            try {
+                return active.get();
+            } catch (Exception e) {
+                return new StreamResult("", "");
+            }
+        }
+        StreamResult res = new StreamResult("", "");
         try {
             Map<String, String> params = new LinkedHashMap<>();
             params.put("id", encodeId);
             Map<String, Object> root = apiGet("/api/v2/song/get/streaming", params);
-            if (root == null || asLong(root.get("err"), -1L) != 0L) {
-                return "";
+            if (root != null && asLong(root.get("err"), -1L) == 0L) {
+                Map<String, Object> data = asMap(root.get("data"));
+                if (data != null) {
+                    res = selectBestStream(data);
+                    if (res.isPlayable()) {
+                        cacheStreamResult(encodeId, res);
+                    }
+                }
             }
-            Map<String, Object> data = asMap(root.get("data"));
-            if (data == null) {
-                return "";
-            }
-            String u320 = asString(data.get("320"));
-            String u128 = asString(data.get("128"));
-            if ("128".equals(config.getPreferredQuality())) {
-                if (isHttpUrl(u128)) return u128;
-                if (isHttpUrl(u320)) return u320;
-            } else {
-                if (isHttpUrl(u320)) return u320;
-                if (isHttpUrl(u128)) return u128;
-            }
-            return "";
+            return res;
         } catch (Exception e) {
             log.debug("Failed to fetch Zing MP3 streaming URL for {}: {}", encodeId, e.getMessage());
-            return "";
+            return res;
+        } finally {
+            created.complete(res);
+            inflightStreams.remove(encodeId, created);
         }
+    }
+
+    private StreamResult selectBestStream(Map<String, Object> data) {
+        String uLossless = asString(data.get("lossless"));
+        String u320 = asString(data.get("320"));
+        String u128 = asString(data.get("128"));
+        String pref = config.getPreferredQuality() != null
+                ? config.getPreferredQuality().trim().toLowerCase(Locale.ROOT)
+                : "";
+        if ("128".equals(pref)) {
+            if (isHttpUrl(u128)) return new StreamResult(u128, "128");
+            if (isHttpUrl(u320)) return new StreamResult(u320, "320");
+            if (isHttpUrl(uLossless)) return new StreamResult(uLossless, "lossless");
+        } else if ("320".equals(pref) && !config.isPreferLossless()) {
+            if (isHttpUrl(u320)) return new StreamResult(u320, "320");
+            if (isHttpUrl(uLossless)) return new StreamResult(uLossless, "lossless");
+            if (isHttpUrl(u128)) return new StreamResult(u128, "128");
+        } else {
+            if (isHttpUrl(uLossless)) return new StreamResult(uLossless, "lossless");
+            if (isHttpUrl(u320)) return new StreamResult(u320, "320");
+            if (isHttpUrl(u128)) return new StreamResult(u128, "128");
+        }
+        return new StreamResult("", "");
+    }
+
+    private void cacheStreamResult(String encodeId, StreamResult res) {
+        long now = System.currentTimeMillis();
+        long expiresAt = now + STREAM_CACHE_DEFAULT_TTL_MS;
+        Matcher m = EXPIRY_PARAM_PATTERN.matcher(res.url);
+        if (m.find()) {
+            try {
+                long rawExp = Long.parseLong(m.group(1));
+                long expMs = rawExp < 10_000_000_000L ? rawExp * 1000L : rawExp;
+                long safeExp = expMs - 60_000L;
+                if (safeExp > now) {
+                    expiresAt = Math.min(expiresAt, safeExp);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        if (streamCache.size() >= STREAM_CACHE_MAX) {
+            streamCache.entrySet().removeIf(e -> now >= e.getValue().expiresAtMs);
+            if (streamCache.size() >= STREAM_CACHE_MAX) {
+                streamCache.clear();
+            }
+        }
+        streamCache.put(encodeId, new CachedStream(res, expiresAt));
     }
 
     private List<AudioTrack> buildTrackList(List<Object> items, int limit) {
@@ -325,17 +516,22 @@ public class ZingMp3AudioSourceManager implements AudioSourceManager {
             if (!forceRefresh && sessionReady && (now - sessionRefreshedAtMs) < 1800_000L) {
                 return;
             }
-            HttpURLConnection conn = (HttpURLConnection) new URL(BASE_URL + "/").openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(15000);
-            conn.setRequestProperty("User-Agent", USER_AGENT);
-            conn.setRequestProperty("Accept-Encoding", "gzip");
-            conn.getResponseCode();
-            captureResponseMetadata(conn);
-            readAllAndClose(conn);
-            sessionReady = true;
-            sessionRefreshedAtMs = System.currentTimeMillis();
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(BASE_URL + "/"))
+                        .timeout(Duration.ofSeconds(12))
+                        .header("User-Agent", USER_AGENT)
+                        .header("Accept-Encoding", "gzip, deflate")
+                        .GET()
+                        .build();
+                HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+                captureClockOffset(resp);
+                readDecodedStream(resp.body(), resp.headers().firstValue("Content-Encoding").orElse(""));
+                sessionReady = true;
+                sessionRefreshedAtMs = System.currentTimeMillis();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted initializing Zing MP3 session", ie);
+            }
         }
     }
 
@@ -384,70 +580,49 @@ public class ZingMp3AudioSourceManager implements AudioSourceManager {
             urlBuilder.append(urlEncode(e.getKey())).append('=').append(urlEncode(e.getValue()));
         }
 
-        HttpURLConnection conn = (HttpURLConnection) new URL(urlBuilder.toString()).openConnection();
-        conn.setRequestMethod("GET");
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(15000);
-        conn.setRequestProperty("User-Agent", USER_AGENT);
-        conn.setRequestProperty("Referer", BASE_URL + "/");
-        conn.setRequestProperty("Accept", "application/json, text/plain, */*");
-        conn.setRequestProperty("Accept-Encoding", "gzip");
-        String cookieHeader = buildCookieHeader();
-        if (!cookieHeader.isEmpty()) {
-            conn.setRequestProperty("Cookie", cookieHeader);
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(urlBuilder.toString()))
+                    .timeout(Duration.ofSeconds(12))
+                    .header("User-Agent", USER_AGENT)
+                    .header("Referer", BASE_URL + "/")
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Accept-Encoding", "gzip, deflate")
+                    .GET()
+                    .build();
+            HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+            captureClockOffset(resp);
+            String body = readDecodedStream(resp.body(), resp.headers().firstValue("Content-Encoding").orElse(""));
+            return asMap(SimpleJson.parse(body));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted requesting " + apiPath, ie);
         }
-
-        captureResponseMetadata(conn);
-        String body = readAllAndClose(conn);
-        return asMap(SimpleJson.parse(body));
     }
 
-    private void captureResponseMetadata(HttpURLConnection conn) {
-        String dateHdr = conn.getHeaderField("Date");
-        if (dateHdr != null && !dateHdr.isEmpty()) {
-            try {
-                long srvMs = ZonedDateTime.parse(dateHdr.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli();
-                this.clockOffsetMs = srvMs - System.currentTimeMillis();
-            } catch (Exception ignored) {
-            }
-        }
-        Map<String, List<String>> hdrs = conn.getHeaderFields();
-        if (hdrs == null) return;
-        for (Map.Entry<String, List<String>> entry : hdrs.entrySet()) {
-            if (entry.getKey() != null && "Set-Cookie".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
-                for (String rawCookie : entry.getValue()) {
-                    int semi = rawCookie.indexOf(';');
-                    String kv = semi >= 0 ? rawCookie.substring(0, semi) : rawCookie;
-                    int eq = kv.indexOf('=');
-                    if (eq > 0) {
-                        cookies.put(kv.substring(0, eq).trim(), kv.substring(eq + 1).trim());
-                    }
+    private void captureClockOffset(HttpResponse<?> resp) {
+        resp.headers().firstValue("Date").ifPresent(dateHdr -> {
+            if (!dateHdr.isEmpty()) {
+                try {
+                    long srvMs = ZonedDateTime.parse(dateHdr.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli();
+                    this.clockOffsetMs = srvMs - System.currentTimeMillis();
+                } catch (Exception ignored) {
                 }
             }
-        }
+        });
     }
 
-    private String buildCookieHeader() {
-        if (cookies.isEmpty()) return "";
-        StringBuilder sb = new StringBuilder();
-        for (Map.Entry<String, String> e : cookies.entrySet()) {
-            if (sb.length() > 0) sb.append("; ");
-            sb.append(e.getKey()).append('=').append(e.getValue());
-        }
-        return sb.toString();
-    }
-
-    private static String readAllAndClose(HttpURLConnection conn) throws IOException {
-        int code = conn.getResponseCode();
-        InputStream in = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
-        if (in == null) return "";
-        String enc = conn.getContentEncoding();
-        if (enc != null && enc.toLowerCase(Locale.ROOT).contains("gzip")) {
-            in = new GZIPInputStream(in);
+    private static String readDecodedStream(InputStream rawIn, String contentEncoding) throws IOException {
+        if (rawIn == null) return "";
+        String enc = contentEncoding != null ? contentEncoding.toLowerCase(Locale.ROOT) : "";
+        InputStream in = rawIn;
+        if (enc.contains("gzip")) {
+            in = new GZIPInputStream(rawIn);
+        } else if (enc.contains("deflate")) {
+            in = new InflaterInputStream(rawIn);
         }
         try (InputStream stream = in) {
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
+            byte[] buf = new byte[8192];
             int n;
             while ((n = stream.read(buf)) != -1) {
                 baos.write(buf, 0, n);
@@ -534,6 +709,7 @@ public class ZingMp3AudioSourceManager implements AudioSourceManager {
         return new ZingMp3AudioTrack(trackInfo, this);
     }
     @Override public void shutdown() {
+        prefetchExecutor.shutdownNow();
         httpAudioSourceManager.shutdown();
     }
 

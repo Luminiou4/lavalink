@@ -17,7 +17,8 @@ public class ZingMp3Config {
     private int searchLimit = 10;
     private int playlistLoadLimit = 100;
     private int artistLoadLimit = 40;
-    private String preferredQuality = "320";
+    private String preferredQuality = "lossless";
+    private boolean preferLossless = true;
     private List<String> providers = new ArrayList<>(Arrays.asList(
             "dzsearch:%QUERY%",
             "ytsearch:%QUERY%"
@@ -39,6 +40,8 @@ public class ZingMp3Config {
     public void setArtistLoadLimit(int artistLoadLimit) { this.artistLoadLimit = artistLoadLimit; }
     public String getPreferredQuality() { return preferredQuality; }
     public void setPreferredQuality(String preferredQuality) { this.preferredQuality = preferredQuality; }
+    public boolean isPreferLossless() { return preferLossless; }
+    public void setPreferLossless(boolean preferLossless) { this.preferLossless = preferLossless; }
     public List<String> getProviders() { return providers; }
     public void setProviders(List<String> providers) {
         if (providers != null && !providers.isEmpty()) {

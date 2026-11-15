@@ -17,6 +17,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 public class FacebookAudioTrack extends DelegatedAudioTrack {
     private static final Logger log = LoggerFactory.getLogger(FacebookAudioTrack.class);
@@ -76,10 +77,13 @@ public class FacebookAudioTrack extends DelegatedAudioTrack {
                     @Override public void noMatches() { cf.complete(null); }
                     @Override public void loadFailed(FriendlyException exception) { cf.complete(null); }
                 });
-                AudioTrack mirrored = cf.get();
-                if (mirrored instanceof InternalAudioTrack) {
-                    processDelegate((InternalAudioTrack) mirrored, localExecutor);
-                    return;
+                try {
+                    AudioTrack mirrored = cf.get(12, TimeUnit.SECONDS);
+                    if (mirrored instanceof InternalAudioTrack) {
+                        processDelegate((InternalAudioTrack) mirrored, localExecutor);
+                        return;
+                    }
+                } catch (Exception ignored) {
                 }
             }
         }
