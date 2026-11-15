@@ -70,16 +70,23 @@ plugins:
 
   lavasrc:
     providers:
+      - 'dzisrc:%ISRC%'
       - 'ytsearch:"%ISRC%"'
       - 'ytsearch:%QUERY%'
       - 'scsearch:%QUERY%'
     sources:
-      spotify: false
+      spotify: true
       applemusic: false
       deezer: true
       yandexmusic: false
       flowerytts: false
       youtube: false
+    spotify:
+      countryCode: "VN"
+      playlistLoadLimit: 6
+      albumLoadLimit: 6
+      resolveArtistsInSearch: true
+      localFiles: false
     deezer:
       masterDecryptionKey: "g4el58wc0zvf9na1"
       arl: "9d59532afaba3a4f06df97353dc9021e8d06dc0db56bc42da9bc024fc894ea1c0caff0ea33d11c31c39d321957187bdc5f1751c690ef2f719f2451526ee6cf5f118167bc3ff6fea8bb3bf357833a09386b20a88415401a24ea97a511f511c500"
@@ -95,6 +102,52 @@ plugins:
       - "outro"
       - "music_offtopic"
       - "selfpromo"
+
+  tidal:
+    enabled: true
+    clientId: "IlDNdQe19A99mvrk"
+    clientSecret: "q4eiijSRxxj6mI9BKy1lAGA27PTbYnTRzBe8l6XsUdA="
+    countryCode: "US"
+    searchLimit: 10
+    playlistLoadLimit: 100
+    albumLoadLimit: 100
+    artistLoadLimit: 50
+    recommendationsLimit: 20
+    providers:
+      - 'dzisrc:%ISRC%'
+      - 'ytsearch:"%ISRC%"'
+      - 'dzsearch:%QUERY%'
+      - 'ytsearch:%QUERY%'
+
+  zingmp3:
+    enabled: true
+    apiKey: "X5BM3w8N7MKozC0B85o4KMlzLZKhV00y"
+    secretKey: "acOrvUS15XRW2o9JksiK1KgQ6Vbds8ZW"
+    appVersion: "1.22.4"
+    searchLimit: 10
+    playlistLoadLimit: 100
+    artistLoadLimit: 40
+    preferredQuality: "320"
+    providers:
+      - 'dzsearch:%QUERY%'
+      - 'ytsearch:%QUERY%'
+
+  nhaccuatui:
+    enabled: true
+    preferFlac: true
+    searchLimit: 10
+    playlistLoadLimit: 100
+    artistLoadLimit: 50
+    providers:
+      - 'dzsearch:%QUERY%'
+      - 'ytsearch:%QUERY%'
+
+  ncs:
+    enabled: true
+    searchLimit: 10
+    playlistLoadLimit: 50
+    providers:
+      - 'ytsearch:%QUERY% NCS'
 
 logging:
   file:
