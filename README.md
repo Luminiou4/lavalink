@@ -22,10 +22,12 @@
   * Chạy trên Node 18 Botkeep (`node18.botkeep.cloud:61586`).
   * Bật giao thức **HTTP/2** tăng tốc độ truyền tải audio stream song song.
 * **Bộ Đệm & Chất Lượng Âm Thanh**:
-  * `opusEncodingQuality`: `10` (Cao nhất)
-  * `resamplingQuality`: `HIGH`
-  * `frameBufferDurationMs`: `5000ms` (Chống giật lag khi mạng biến động)
-  * `bufferDurationMs`: `400ms`
+  * `opusEncodingQuality`: `9` (Tối ưu cân bằng giữa chất lượng âm thanh và tải CPU)
+  * `resamplingQuality`: `MEDIUM` (Giảm spike CPU tránh khựng tiếng)
+  * `frameBufferDurationMs`: `12000ms` (Chống giật lag khi mạng biến động)
+  * `bufferDurationMs`: `600ms`
+  * `trackStuckThresholdMs`: `15000ms`
+  * `timeouts`: `connect=10000ms`, `connectionRequest=10000ms`, `socket=20000ms`
 * **Nguồn phát kích hoạt**:
   * Deezer HiFi (FLAC, MP3 320kbps)
   * YouTube & YouTube Music
